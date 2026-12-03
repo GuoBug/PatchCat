@@ -389,6 +389,9 @@ export interface KnowledgeRetrievePortOptions {
     baseUrl?: string;
     apiKey?: string;
   };
+  strictRelevanceFloor?: boolean;
+  maxContextTokens?: number;
+  preferNewest?: boolean;
 }
 
 /**
@@ -411,6 +414,19 @@ export interface KnowledgeRetrievePort {
   ): Promise<{
     context: string;
     chunks: unknown[];
+    abstained?: boolean;
+    abstain_reason?: 'empty_kb' | 'no_query_match' | 'below_relevance_floor';
+    retrieval_summary?: {
+      query_tokens: string[];
+      total_active_chunks: number;
+      bm25_hits: number;
+      vector_hits: number;
+      filtered_below_floor: number;
+      omitted_by_budget: number;
+      used_tokens: number;
+      budget_tokens?: number;
+      unused_tokens?: number;
+    };
     vector_status?: 'disabled' | 'active' | 'degraded';
     vector_error?: string;
   }>;

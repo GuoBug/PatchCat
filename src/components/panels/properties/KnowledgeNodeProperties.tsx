@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Database, Sparkles, Key, Eye, EyeOff, Zap, AlertTriangle } from 'lucide-react';
+import { Database, Sparkles, Key, Eye, EyeOff, Zap, AlertTriangle, ShieldCheck } from 'lucide-react';
 import { useTranslation } from '../../../i18n/useTranslation.ts';
 import { useKnowledgeStore } from '../../../stores/knowledge-store.ts';
 import { useSettingsStore, type ProviderId } from '../../../stores/settings-store.ts';
@@ -351,6 +351,91 @@ export const KnowledgeNodeProperties: React.FC<KnowledgeNodePropertiesProps> = (
             }
             className="w-full accent-cyan-600 dark:accent-cyan-400 bg-slate-200 dark:bg-slate-950 cursor-pointer"
           />
+        </div>
+
+        {/* ── Retrieval Governance & Guardrails (Relevance Floor, Token Budget, Stated Date) ── */}
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 p-3 space-y-3 shadow-2xs">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+            <ShieldCheck className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
+            <span>{t.propertyPanel.retrievalGovernanceTitle}</span>
+          </div>
+
+          {/* Strict Relevance Floor */}
+          <label className="flex items-start justify-between gap-2 cursor-pointer">
+            <div className="space-y-0.5">
+              <span className="text-xs font-medium text-slate-800 dark:text-slate-200 block">
+                {t.propertyPanel.strictRelevanceFloor}
+              </span>
+              <span className="text-[10px] text-slate-500 dark:text-slate-400 block leading-tight">
+                {t.propertyPanel.strictRelevanceFloorDesc}
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={
+                typeof config['strictRelevanceFloor'] === 'boolean'
+                  ? (config['strictRelevanceFloor'] as boolean)
+                  : typeof config['scoreThreshold'] === 'number' &&
+                    (config['scoreThreshold'] as number) > 0
+              }
+              onChange={(e) =>
+                updateNodeConfig(nodeId, { strictRelevanceFloor: e.target.checked })
+              }
+              className="accent-cyan-600 cursor-pointer w-4 h-4 rounded shrink-0 mt-0.5"
+            />
+          </label>
+
+          {/* Max Context Token Budget */}
+          <div className="space-y-1 pt-1 border-t border-slate-200/70 dark:border-slate-800/70">
+            <label className="text-[11px] font-medium text-slate-700 dark:text-slate-300 block">
+              {t.propertyPanel.maxContextTokens}
+            </label>
+            <input
+              type="number"
+              min="0"
+              step="100"
+              value={
+                typeof config['maxContextTokens'] === 'number' &&
+                (config['maxContextTokens'] as number) > 0
+                  ? (config['maxContextTokens'] as number)
+                  : ''
+              }
+              onChange={(e) => {
+                const raw = e.target.value.trim();
+                if (!raw) {
+                  updateNodeConfig(nodeId, { maxContextTokens: undefined });
+                  return;
+                }
+                const parsed = parseInt(raw, 10);
+                updateNodeConfig(nodeId, {
+                  maxContextTokens: !isNaN(parsed) && parsed > 0 ? parsed : undefined,
+                });
+              }}
+              placeholder={t.propertyPanel.maxContextTokensPlaceholder}
+              className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-200 font-mono focus:outline-none focus:ring-2 focus:ring-cyan-500/20 focus:border-cyan-500"
+            />
+            <span className="text-[10px] text-slate-500 dark:text-slate-400 block leading-tight">
+              {t.propertyPanel.maxContextTokensDesc}
+            </span>
+          </div>
+
+          {/* Prefer Newest Stated Date */}
+          <label className="flex items-start justify-between gap-2 pt-1 border-t border-slate-200/70 dark:border-slate-800/70 cursor-pointer">
+            <div className="space-y-0.5">
+              <span className="text-xs font-medium text-slate-800 dark:text-slate-200 block">
+                {t.propertyPanel.preferNewest}
+              </span>
+              <span className="text-[10px] text-slate-500 dark:text-slate-400 block leading-tight">
+                {t.propertyPanel.preferNewestDesc}
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(config['preferNewest'])}
+              onChange={(e) => updateNodeConfig(nodeId, { preferNewest: e.target.checked })}
+              className="accent-cyan-600 cursor-pointer w-4 h-4 rounded shrink-0 mt-0.5"
+            />
+          </label>
         </div>
 
         {/* ── Browser-Native Multi-Provider Vector Embedding Section (Phase 4.19) ── */}

@@ -154,6 +154,29 @@ export interface Translations {
     embeddingOllamaCorsHint: string;
     showChunksView: string;
     showContextView: string;
+    retrievalGovernanceTitle: string;
+    strictRelevanceFloor: string;
+    strictRelevanceFloorDesc: string;
+    maxContextTokens: string;
+    maxContextTokensPlaceholder: string;
+    maxContextTokensDesc: string;
+    preferNewest: string;
+    preferNewestDesc: string;
+    abstainedBadge: string;
+    abstainedEmptyHint: string;
+    abstainReasonEmptyKb: string;
+    abstainReasonNoMatch: string;
+    abstainReasonBelowFloor: string;
+    filteredBelowFloorLabel: string;
+    omittedByBudgetLabel: string;
+    tokenBudgetLabel: string;
+    explainFoundBy: string;
+    explainRankChain: string;
+    explainLexicalCoverage: string;
+    explainStatedDate: string;
+    lexicalCoverageStrong: string;
+    lexicalCoveragePartial: string;
+    lexicalCoverageNone: string;
     modelConfig: string;
     provider: string;
     model: string;
@@ -919,6 +942,33 @@ export const translations: Record<Language, Translations> = {
         'Ollama browser connections require setting OLLAMA_ORIGINS="*" on your Ollama server environment.',
       showChunksView: 'Chunks & Rank Inspector',
       showContextView: 'Raw Context Text',
+      retrievalGovernanceTitle: 'Retrieval Governance & Guardrails',
+      strictRelevanceFloor: 'Strict Relevance Floor (Abstain on Miss)',
+      strictRelevanceFloorDesc:
+        'Return empty chunks & abstained=true when nothing passes the floor instead of stuffing fallback noise.',
+      maxContextTokens: 'Max Context Token Budget (Optional)',
+      maxContextTokensPlaceholder: 'Unlimited (0 or blank)',
+      maxContextTokensDesc:
+        'Admits highest-ranked chunks up to budget using deterministic token estimation; never pads with low-relevance filler.',
+      preferNewest: 'Prefer Latest Stated Date on Near-Ties',
+      preferNewestDesc:
+        'Breaks near-tie relevance scores in favor of chunks with a newer explicit stated_date.',
+      abstainedBadge: 'Abstained',
+      abstainedEmptyHint:
+        'Retrieval abstained safely — downstream ConditionNode can route via {{nodeId.abstained}}.',
+      abstainReasonEmptyKb: 'Knowledge base has no active chunks',
+      abstainReasonNoMatch: 'No query term or vector match found',
+      abstainReasonBelowFloor: 'All candidates fell below relevance floor',
+      filteredBelowFloorLabel: 'Filtered below floor',
+      omittedByBudgetLabel: 'Omitted by token budget',
+      tokenBudgetLabel: 'Tokens',
+      explainFoundBy: 'Channels',
+      explainRankChain: 'Rank Chain',
+      explainLexicalCoverage: 'Lexical',
+      explainStatedDate: 'Stated Date',
+      lexicalCoverageStrong: 'Strong',
+      lexicalCoveragePartial: 'Partial',
+      lexicalCoverageNone: 'None',
       modelConfig: 'Model Configuration',
       provider: 'Provider',
       model: 'Model',
@@ -1707,6 +1757,32 @@ export const translations: Record<Language, Translations> = {
         '若直连 Ollama 遇到 CORS 报错，请在 Ollama 运行环境中配置 OLLAMA_ORIGINS="*" 后重启服务。',
       showChunksView: '切片位次分析',
       showContextView: '组装上下文正文',
+      retrievalGovernanceTitle: '检索治理与确定性护栏',
+      strictRelevanceFloor: '严格相关性截断（低于阈值直接拒答）',
+      strictRelevanceFloorDesc:
+        '过滤后无命中时直接返回空切片与 abstained=true，严禁强塞低分噪音切片。',
+      maxContextTokens: '最大上下文 Token 预算（可选）',
+      maxContextTokensPlaceholder: '不限（留空或填 0）',
+      maxContextTokensDesc:
+        '按排序从高到低依次接纳切片，超出预算即止步，宁可留空也不硬塞低相关凑数内容。',
+      preferNewest: '同主题优先最新陈述日期 (stated_date)',
+      preferNewestDesc: '相关性近似同分时，优先召回带有更新陈述日期的现行文档切片。',
+      abstainedBadge: '已安全拒答 (Abstained)',
+      abstainedEmptyHint:
+        '检索已触发安全拒答拦截 —— 下游条件节点可通过 {{nodeId.abstained}} 确定性路由至兜底分支。',
+      abstainReasonEmptyKb: '知识库暂无可用切片',
+      abstainReasonNoMatch: '查询未命中任何词项或向量信号',
+      abstainReasonBelowFloor: '全部候选切片均低于相关性地板',
+      filteredBelowFloorLabel: '拦截低分噪音',
+      omittedByBudgetLabel: '预算裁剪',
+      tokenBudgetLabel: 'Token 占用',
+      explainFoundBy: '召回通道',
+      explainRankChain: '位次跃迁',
+      explainLexicalCoverage: '词法覆盖',
+      explainStatedDate: '陈述日期',
+      lexicalCoverageStrong: '强覆盖',
+      lexicalCoveragePartial: '部分覆盖',
+      lexicalCoverageNone: '无词法命中',
       modelConfig: '模型与推理配置',
       provider: '模型服务商',
       model: '推理模型',

@@ -9,7 +9,20 @@
 import { nanoid } from 'nanoid';
 import { parseDocumentFile } from '../document-parser.ts';
 import { safeSetLocalStorageItem } from './storage-adapter.ts';
-import { BM25Index, reciprocalRankFusion, type BM25SearchResult } from '../search/bm25-engine.ts';
+import {
+  BM25Index,
+  DEFAULT_STOPWORDS,
+  reciprocalRankFusion,
+  tokenize,
+  type BM25SearchResult,
+  type RRFChannelDetail,
+} from '../search/bm25-engine.ts';
+import {
+  extractStatedDate,
+  extractStatedDateFromFilename,
+  type StatedDateSource,
+} from '../search/stated-date.ts';
+import { estimateTextTokens } from '../../engine/context-manager.ts';
 import { logger } from '../../engine/logger.ts';
 import {
   rerankDocuments,
@@ -25,7 +38,7 @@ import {
 import { FlatVectorIndex } from '../search/flat-vector-index.ts';
 import { indexedDb, type VectorEmbeddingRecord } from './indexeddb-adapter.ts';
 
-export type { KnowledgeRerankOptions, EmbeddingConfig, IBrowserEmbeddingClient };
+export type { KnowledgeRerankOptions, EmbeddingConfig, IBrowserEmbeddingClient, StatedDateSource };
 
 export interface KnowledgeBaseSummary {
   id: string;
@@ -59,6 +72,8 @@ export interface DocumentItem {
   status: string;
   chunk_size: number;
   chunk_overlap: number;
+  stated_date?: string;
+  stated_date_source?: StatedDateSource;
   created_at?: string | number;
 }
 
@@ -71,6 +86,8 @@ export interface DocumentChunkItem {
   token_count: number;
   hit_count: number;
   is_active: boolean;
+  stated_date?: string;
+  stated_date_source?: StatedDateSource;
   created_at?: string | number;
 }
 
@@ -93,6 +110,33 @@ export interface ChunkOptions {
   chunkOverlap?: number;
 }
 
+export type KnowledgeAbstainReason = 'empty_kb' | 'no_query_match' | 'below_relevance_floor';
+export type RetrievalFoundByChannel = 'bm25' | 'vector' | 'vector_heuristic';
+export type LexicalCoverageLevel = 'strong' | 'partial' | 'none';
+export type ChunkAdmissionReason = 'rerank_threshold' | 'coarse_threshold' | 'fallback_floor';
+
+export interface KnowledgeRetrievalChunkExplain {
+  found_by: RetrievalFoundByChannel[];
+  bm25_rank?: number;
+  vector_rank?: number;
+  rrf_rank?: number;
+  rerank_rank?: number;
+  lexical_coverage: LexicalCoverageLevel;
+  admitted_by: ChunkAdmissionReason;
+}
+
+export interface KnowledgeRetrievalSummary {
+  query_tokens: string[];
+  total_active_chunks: number;
+  bm25_hits: number;
+  vector_hits: number;
+  filtered_below_floor: number;
+  omitted_by_budget: number;
+  used_tokens: number;
+  budget_tokens?: number;
+  unused_tokens?: number;
+}
+
 export interface KnowledgeRetrievalChunk {
   id: string;
   doc_id: string;
@@ -112,6 +156,9 @@ export interface KnowledgeRetrievalChunk {
   rerank_rank?: number;
   rank_delta?: number;
   matched_terms?: string[];
+  stated_date?: string;
+  stated_date_source?: StatedDateSource;
+  explain?: KnowledgeRetrievalChunkExplain;
 }
 
 export interface KnowledgeRetrieveOptions {
@@ -121,11 +168,20 @@ export interface KnowledgeRetrieveOptions {
   rrfK?: number;
   rerank?: KnowledgeRerankOptions;
   embedding?: EmbeddingConfig;
+  /** When true (or when scoreThreshold > 0), strictly abstain instead of stuffing fallback chunks. */
+  strictRelevanceFloor?: boolean;
+  /** Optional deterministic context token budget (0 or omitted = unlimited). */
+  maxContextTokens?: number;
+  /** When true, break near-tie relevance scores in favor of newer stated_date. */
+  preferNewest?: boolean;
 }
 
 export interface KnowledgeRetrievalResult {
   context: string;
   chunks: KnowledgeRetrievalChunk[];
+  abstained?: boolean;
+  abstain_reason?: KnowledgeAbstainReason;
+  retrieval_summary?: KnowledgeRetrievalSummary;
   vector_status?: 'disabled' | 'active' | 'degraded';
   vector_error?: string;
 }
@@ -538,6 +594,7 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
     // Simple chunking for local mode
     const preview = await this.previewChunks(text, { chunkSize, chunkOverlap });
     const docId = `doc_${nanoid(8)}`;
+    const docStatedDate = extractStatedDate(text, filename);
 
     const newDoc: DocumentItem = {
       id: docId,
@@ -550,20 +607,36 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
       status: 'completed',
       chunk_size: chunkSize,
       chunk_overlap: chunkOverlap,
+      ...(docStatedDate.stated_date
+        ? {
+            stated_date: docStatedDate.stated_date,
+            stated_date_source: docStatedDate.stated_date_source,
+          }
+        : {}),
       created_at: Date.now(),
     };
 
-    const newChunks: DocumentChunkItem[] = preview.chunks.map((item) => ({
-      id: `chunk_${nanoid(8)}`,
-      kb_id: kbId,
-      doc_id: docId,
-      position: item.position,
-      content: item.content,
-      token_count: item.token_count,
-      hit_count: 0,
-      is_active: true,
-      created_at: Date.now(),
-    }));
+    const newChunks: DocumentChunkItem[] = preview.chunks.map((item) => {
+      const chunkStated = extractStatedDate(item.content);
+      const effectiveDate = chunkStated.stated_date ? chunkStated : docStatedDate;
+      return {
+        id: `chunk_${nanoid(8)}`,
+        kb_id: kbId,
+        doc_id: docId,
+        position: item.position,
+        content: item.content,
+        token_count: item.token_count,
+        hit_count: 0,
+        is_active: true,
+        ...(effectiveDate.stated_date
+          ? {
+              stated_date: effectiveDate.stated_date,
+              stated_date_source: effectiveDate.stated_date_source,
+            }
+          : {}),
+        created_at: Date.now(),
+      };
+    });
 
     const docs = this.getStoredDocs();
     docs.unshift(newDoc);
@@ -792,20 +865,58 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
   ): Promise<KnowledgeRetrievalResult> {
     const docs = this.getStoredDocs().filter((d) => d.kb_id === kbId);
     const docMap = new Map<string, string>();
-    docs.forEach((d) => docMap.set(d.id, d.name));
+    const docRecordMap = new Map<string, DocumentItem>();
+    docs.forEach((d) => {
+      docMap.set(d.id, d.name);
+      docRecordMap.set(d.id, d);
+    });
 
     const chunks = this.getStoredChunks().filter((c) => c.kb_id === kbId && c.is_active !== false);
+    const budgetTokens =
+      typeof options?.maxContextTokens === 'number' && options.maxContextTokens > 0
+        ? Math.floor(options.maxContextTokens)
+        : undefined;
 
     if (chunks.length === 0) {
-      return { context: '', chunks: [] };
+      const hasGovernanceOptions =
+        scoreThreshold > 0 ||
+        options?.strictRelevanceFloor !== undefined ||
+        budgetTokens !== undefined ||
+        options?.preferNewest !== undefined;
+
+      if (!hasGovernanceOptions) {
+        return { context: '', chunks: [] };
+      }
+
+      const emptyQueryTokens = query ? Array.from(new Set(tokenize(query))) : [];
+      return {
+        context: '',
+        chunks: [],
+        abstained: true,
+        abstain_reason: 'empty_kb',
+        retrieval_summary: {
+          query_tokens: emptyQueryTokens,
+          total_active_chunks: 0,
+          bm25_hits: 0,
+          vector_hits: 0,
+          filtered_below_floor: 0,
+          omitted_by_budget: 0,
+          used_tokens: 0,
+          ...(budgetTokens !== undefined
+            ? { budget_tokens: budgetTokens, unused_tokens: budgetTokens }
+            : {}),
+        },
+      };
     }
 
     const searchMode = options?.searchMode || 'hybrid';
     const bm25Weight = typeof options?.bm25Weight === 'number' ? options.bm25Weight : 0.5;
     const vectorWeight = typeof options?.vectorWeight === 'number' ? options.vectorWeight : 0.5;
     const rrfK = typeof options?.rrfK === 'number' ? options.rrfK : 60;
+    const preferNewest = Boolean(options?.preferNewest);
 
     const q = (query || '').toLowerCase().trim();
+    const queryTokens = q ? Array.from(new Set(tokenize(query))) : [];
 
     // 1. Compute Dense / Semantic Vector Scores
     const terms = new Set<string>();
@@ -816,7 +927,9 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
 
     // Generic Chinese sliding n-gram extraction (2-gram, 3-gram, 4-gram)
     // Completely domain-agnostic without biased hardcoded vocabulary
-    const chineseChars = q.match(/[\u4e00-\u9fa5]/g) || [];
+    const chineseChars = (q.match(/[\u4e00-\u9fa5]/g) || []).filter(
+      (ch) => !DEFAULT_STOPWORDS.has(ch),
+    );
     const chineseSegments = q.match(/[\u4e00-\u9fa5]+/g) || [];
     chineseSegments.forEach((segment) => {
       const len = segment.length;
@@ -838,6 +951,9 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
     });
 
     const computeHeuristicDenseScore = (chunk: DocumentChunkItem): number => {
+      if (!q) {
+        return 0.75;
+      }
       const contentLower = chunk.content.toLowerCase();
       let termMatches = 0;
       terms.forEach((term) => {
@@ -847,24 +963,36 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
       chineseChars.forEach((ch) => {
         if (contentLower.includes(ch)) charOverlapCount++;
       });
+
+      // Zero-signal guard: when query is non-empty and chunk has zero lexical/n-gram/char overlap,
+      // do NOT inflate with a 0.45 constant floor — truthfully return 0.
+      if (terms.size === 0 && chineseChars.length === 0) {
+        return contentLower.includes(q) ? 0.5 : 0;
+      }
+      if (termMatches === 0 && charOverlapCount === 0) {
+        return 0;
+      }
+
       const charOverlapRatio =
         chineseChars.length > 0 ? charOverlapCount / chineseChars.length : 0;
-      const similarity =
-        terms.size > 0
-          ? Math.min(
-              0.96,
-              0.45 +
-                (termMatches / Math.max(1, terms.size)) * 0.35 +
-                charOverlapRatio * 0.16,
-            )
-          : 0.75;
+
+      // When multi-char terms exist but ZERO terms matched (only incidental single CJK chars),
+      // do NOT apply the 0.45 base floor; keep score strictly low (< 0.20).
+      if (terms.size > 0 && termMatches === 0) {
+        return parseFloat((charOverlapRatio * 0.2).toFixed(2));
+      }
+
+      const similarity = Math.min(
+        0.96,
+        0.45 + (termMatches / Math.max(1, terms.size)) * 0.35 + charOverlapRatio * 0.16,
+      );
       return parseFloat(similarity.toFixed(2));
     };
 
     let vectorStatus: 'disabled' | 'active' | 'degraded' = 'disabled';
     let vectorError: string | undefined = undefined;
 
-    const denseScored: Array<{ chunk: DocumentChunkItem; denseScore: number }> = [];
+    const denseScored: Array<{ chunk: DocumentChunkItem; denseScore: number; usedTrueVector: boolean }> = [];
 
     if (options?.embedding) {
       try {
@@ -907,12 +1035,14 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
                 denseScored.push({
                   chunk,
                   denseScore: hitMap.get(chunk.id)!,
+                  usedTrueVector: true,
                 });
               } else {
                 // Consistency fallback per PRD-019 §6.2
                 denseScored.push({
                   chunk,
                   denseScore: computeHeuristicDenseScore(chunk),
+                  usedTrueVector: false,
                 });
               }
             }
@@ -934,18 +1064,83 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
         denseScored.push({
           chunk,
           denseScore: computeHeuristicDenseScore(chunk),
+          usedTrueVector: false,
         });
       }
     }
+
+    // Build vector ranking lookup for explain provenance
+    const denseSortedAll = [...denseScored].sort((a, b) => b.denseScore - a.denseScore);
+    const vectorRankMap = new Map<string, number>();
+    let vectorHitsCount = 0;
+    denseSortedAll.forEach((d, idx) => {
+      if (d.denseScore > 0) {
+        vectorHitsCount++;
+        vectorRankMap.set(d.chunk.id, idx + 1);
+      }
+    });
+    const denseInfoMap = new Map(denseScored.map((d) => [d.chunk.id, d]));
 
     // 2. BM25 Inverted Index Search
     const bm25Index = this.getOrBuildBM25Index(kbId, chunks);
     const bm25Results = q ? bm25Index.search(query) : [];
     const bm25Map = new Map<string, BM25SearchResult<DocumentChunkItem>>();
-    for (const r of bm25Results) {
+    const bm25RankMap = new Map<string, number>();
+    bm25Results.forEach((r, idx) => {
       bm25Map.set(r.id, r);
-    }
+      bm25RankMap.set(r.id, idx + 1);
+    });
     const maxBm25Score = bm25Results[0]?.score ?? 0;
+
+    // Resolve stated_date for each chunk (persisted or lazily extracted from chunk/doc)
+    const resolveChunkStatedDate = (
+      chunk: DocumentChunkItem,
+    ): { stated_date?: string; stated_date_source?: StatedDateSource } => {
+      if (chunk.stated_date) {
+        return {
+          stated_date: chunk.stated_date,
+          stated_date_source: chunk.stated_date_source,
+        };
+      }
+      const fromChunk = extractStatedDate(chunk.content);
+      if (fromChunk.stated_date) {
+        return fromChunk;
+      }
+      const doc = docRecordMap.get(chunk.doc_id);
+      if (doc?.stated_date) {
+        return {
+          stated_date: doc.stated_date,
+          stated_date_source: doc.stated_date_source,
+        };
+      }
+      if (doc?.name) {
+        const fromFilename = extractStatedDateFromFilename(doc.name);
+        if (fromFilename) {
+          return {
+            stated_date: fromFilename,
+            stated_date_source: 'filename',
+          };
+        }
+      }
+      return {};
+    };
+
+    const computeLexicalCoverage = (
+      chunkContent: string,
+      bm25MatchedTerms?: string[],
+    ): LexicalCoverageLevel => {
+      if (queryTokens.length === 0) return 'none';
+      const matchedSet = new Set((bm25MatchedTerms || []).map((t) => t.toLowerCase()));
+      const contentLower = chunkContent.toLowerCase();
+      let covered = 0;
+      for (const qt of queryTokens) {
+        if (matchedSet.has(qt) || contentLower.includes(qt)) {
+          covered++;
+        }
+      }
+      if (covered === 0) return 'none';
+      return covered / queryTokens.length >= 0.6 ? 'strong' : 'partial';
+    };
 
     type RetrievedCandidate = {
       chunk: DocumentChunkItem;
@@ -961,6 +1156,14 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
       original_rank?: number;
       rerank_rank?: number;
       rank_delta?: number;
+      stated_date?: string;
+      stated_date_source?: StatedDateSource;
+      found_by: RetrievalFoundByChannel[];
+      bm25_rank?: number;
+      vector_rank?: number;
+      rrf_rank?: number;
+      lexical_coverage: LexicalCoverageLevel;
+      admitted_by?: ChunkAdmissionReason;
     };
 
     let candidateList: RetrievedCandidate[];
@@ -969,9 +1172,10 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
       if (bm25Results.length === 0) {
         candidateList = [];
       } else {
-        candidateList = bm25Results.map((r) => {
+        candidateList = bm25Results.map((r, idx) => {
           const chunk = chunks.find((c) => c.id === r.id)!;
           const sim = Math.min(0.96, Math.max(0.2, 0.45 + 0.50 * r.normalizedScore));
+          const dated = resolveChunkStatedDate(chunk);
           return {
             chunk,
             similarity: parseFloat(sim.toFixed(2)),
@@ -980,6 +1184,11 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
             vector_error: vectorError,
             bm25_score: r.score,
             matched_terms: r.matchedTerms,
+            stated_date: dated.stated_date,
+            stated_date_source: dated.stated_date_source,
+            found_by: ['bm25'],
+            bm25_rank: idx + 1,
+            lexical_coverage: computeLexicalCoverage(chunk.content, r.matchedTerms),
           };
         });
       }
@@ -990,6 +1199,10 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
         terms.forEach((t) => {
           if (contentLower.includes(t)) matched.push(t);
         });
+        const dated = resolveChunkStatedDate(d.chunk);
+        const channelLabel: RetrievalFoundByChannel = d.usedTrueVector
+          ? 'vector'
+          : 'vector_heuristic';
         return {
           chunk: d.chunk,
           similarity: d.denseScore,
@@ -998,13 +1211,16 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
           vector_error: vectorError,
           dense_score: d.denseScore,
           matched_terms: matched,
+          stated_date: dated.stated_date,
+          stated_date_source: dated.stated_date_source,
+          found_by: d.denseScore > 0 || !q ? [channelLabel] : [],
+          vector_rank: vectorRankMap.get(d.chunk.id),
+          lexical_coverage: computeLexicalCoverage(d.chunk.content, matched),
         };
       });
       candidateList.sort((a, b) => b.similarity - a.similarity);
     } else {
       // Hybrid mode (BM25 + Dense Vector via RRF)
-      const denseSorted = [...denseScored].sort((a, b) => b.denseScore - a.denseScore);
-
       const bm25Ranked = {
         name: 'bm25',
         weight: bm25Weight,
@@ -1018,7 +1234,7 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
       const vectorRanked = {
         name: 'vector',
         weight: vectorWeight,
-        items: denseSorted.map((d) => ({
+        items: denseSortedAll.map((d) => ({
           id: d.chunk.id,
           score: d.denseScore,
           item: d.chunk.id,
@@ -1027,17 +1243,17 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
 
       const rrfItems = reciprocalRankFusion<string>([bm25Ranked, vectorRanked], { k: rrfK });
       const chunkMap = new Map(chunks.map((c) => [c.id, c]));
-      const denseMap = new Map(denseScored.map((d) => [d.chunk.id, d.denseScore]));
 
       const totalWeight = bm25Weight + vectorWeight > 0 ? bm25Weight + vectorWeight : 1.0;
       const alpha = bm25Weight / totalWeight;
       const beta = vectorWeight / totalWeight;
 
-      candidateList = rrfItems.map((rrf) => {
+      candidateList = rrfItems.map((rrf, rrfIdx) => {
         const chunk = chunkMap.get(rrf.id)!;
         const bm25Hit = bm25Map.get(rrf.id);
         const bm25Score = bm25Hit?.score;
-        const denseScore = denseMap.get(rrf.id) ?? (vectorStatus === 'active' ? 0.0 : 0.75);
+        const denseInfo = denseInfoMap.get(rrf.id);
+        const denseScore = denseInfo?.denseScore ?? (vectorStatus === 'active' ? 0.0 : 0.75);
         const matchedTerms = bm25Hit?.matchedTerms || [];
 
         let bm25NormSim: number;
@@ -1049,7 +1265,26 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
           bm25NormSim = denseScore * 0.6;
         }
 
-        const hybridSim = Math.min(0.98, Math.max(0.1, alpha * bm25NormSim + beta * denseScore));
+        const rawHybridSim = alpha * bm25NormSim + beta * denseScore;
+        const hybridSim =
+          !bm25Hit && denseScore <= 0 ? 0 : Math.min(0.98, Math.max(0.0, rawHybridSim));
+
+        // Preserve RRF channel provenance from bm25-engine
+        const foundBy: RetrievalFoundByChannel[] = [];
+        const bm25Detail: RRFChannelDetail | undefined = rrf.channelDetails.find(
+          (c) => c.channelName === 'bm25',
+        );
+        const vecDetail: RRFChannelDetail | undefined = rrf.channelDetails.find(
+          (c) => c.channelName === 'vector',
+        );
+        if (bm25Detail) {
+          foundBy.push('bm25');
+        }
+        if (vecDetail && (denseScore > 0 || !q)) {
+          foundBy.push(denseInfo?.usedTrueVector ? 'vector' : 'vector_heuristic');
+        }
+
+        const dated = resolveChunkStatedDate(chunk);
 
         return {
           chunk,
@@ -1061,13 +1296,94 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
           dense_score: denseScore,
           rrf_score: rrf.score,
           matched_terms: matchedTerms,
+          stated_date: dated.stated_date,
+          stated_date_source: dated.stated_date_source,
+          found_by: foundBy,
+          bm25_rank: bm25Detail?.rank ?? bm25RankMap.get(rrf.id),
+          vector_rank: denseScore > 0 ? (vecDetail?.rank ?? vectorRankMap.get(rrf.id)) : undefined,
+          rrf_rank: rrfIdx + 1,
+          lexical_coverage: computeLexicalCoverage(chunk.content, matchedTerms),
         };
       });
     }
 
-    let finalSelection: RetrievedCandidate[];
+    // Helper: deterministic near-tie sort favoring newer stated_date when preferNewest is enabled.
+    // Groups contiguous candidates within a 0.05 relevance band (avoiding quantization boundary artifacts)
+    // and sorts each near-tie band by stated_date descending, then score descending.
+    const applyPreferNewestSort = (list: RetrievedCandidate[], useRerankScore: boolean): void => {
+      if (!preferNewest || list.length <= 1) return;
+      const getScore = (item: RetrievedCandidate) =>
+        useRerankScore ? (item.rerank_score ?? 0) : item.similarity;
+
+      // Ensure descending score baseline before band partitioning
+      list.sort((a, b) => getScore(b) - getScore(a));
+
+      const NEAR_TIE_EPS = 0.05;
+      const reordered: RetrievedCandidate[] = [];
+      let i = 0;
+      while (i < list.length) {
+        const anchorScore = getScore(list[i]!);
+        let j = i + 1;
+        while (j < list.length && anchorScore - getScore(list[j]!) <= NEAR_TIE_EPS) {
+          j++;
+        }
+        const band = list.slice(i, j);
+        band.sort((a, b) => {
+          const dateA = a.stated_date || '';
+          const dateB = b.stated_date || '';
+          if (dateA !== dateB) return dateB.localeCompare(dateA);
+          return getScore(b) - getScore(a);
+        });
+        reordered.push(...band);
+        i = j;
+      }
+
+      list.splice(0, list.length, ...reordered);
+    };
+
     const rerankConfig = options?.rerank;
     const isRerankActive = !!(rerankConfig?.enabled && rerankConfig.baseUrl && rerankConfig.model);
+    const effectiveStrictFloor =
+      options?.strictRelevanceFloor !== undefined
+        ? options.strictRelevanceFloor
+        : scoreThreshold > 0 || (isRerankActive && (rerankConfig?.scoreThreshold ?? 0) > 0);
+
+    const passesCoarseFloor = (item: RetrievedCandidate): boolean => {
+      if (scoreThreshold > 0) {
+        return item.similarity >= scoreThreshold;
+      }
+      if (effectiveStrictFloor && q.length > 0) {
+        return item.similarity > 0;
+      }
+      return item.similarity >= scoreThreshold;
+    };
+
+    let preBudgetSelection: RetrievedCandidate[] = [];
+    let filteredBelowFloor = 0;
+
+    const selectCoarseCandidates = (): RetrievedCandidate[] => {
+      const filtered = candidateList.filter(passesCoarseFloor);
+      filteredBelowFloor = candidateList.length - filtered.length;
+      if (searchMode !== 'hybrid') {
+        filtered.sort((a, b) => b.similarity - a.similarity);
+      }
+      applyPreferNewestSort(filtered, false);
+      const selected = filtered.slice(0, topK);
+      if (selected.length > 0) {
+        selected.forEach((s) => {
+          s.admitted_by = 'coarse_threshold';
+        });
+        return selected;
+      }
+      if (effectiveStrictFloor) {
+        return [];
+      }
+      const fallback = candidateList.slice(0, Math.min(2, topK));
+      fallback.forEach((s) => {
+        s.admitted_by = 'fallback_floor';
+      });
+      return fallback;
+    };
 
     if (isRerankActive && candidateList.length > 0) {
       const poolSize =
@@ -1124,11 +1440,25 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
         const rerankFiltered = rerankedCandidates.filter(
           (item) => (item.rerank_score ?? 0) >= effectiveThreshold,
         );
+        filteredBelowFloor = rerankedCandidates.length - rerankFiltered.length;
+        applyPreferNewestSort(rerankFiltered, true);
         const rerankTopN = rerankConfig.topN ?? topK;
         const selected = rerankFiltered.slice(0, rerankTopN);
 
-        finalSelection =
-          selected.length > 0 ? selected : rerankedCandidates.slice(0, Math.min(2, rerankTopN));
+        if (selected.length > 0) {
+          selected.forEach((s) => {
+            s.admitted_by = 'rerank_threshold';
+          });
+          preBudgetSelection = selected;
+        } else if (effectiveStrictFloor) {
+          preBudgetSelection = [];
+        } else {
+          const fallback = rerankedCandidates.slice(0, Math.min(2, rerankTopN));
+          fallback.forEach((s) => {
+            s.admitted_by = 'fallback_floor';
+          });
+          preBudgetSelection = fallback;
+        }
       } catch (err: unknown) {
         const errMsg = err instanceof Error ? err.message : String(err);
         logger.warn(
@@ -1143,34 +1473,62 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
         // GRACEFUL DEGRADATION AIRBAG:
         // CRITICAL: NEVER apply rerank.scoreThreshold to coarse candidates!
         // RRF and lexical scores have completely different scales than sigmoid rerank scores.
-        const filtered = candidateList.filter((item) => item.similarity >= scoreThreshold);
-        if (searchMode !== 'hybrid') {
-          filtered.sort((a, b) => b.similarity - a.similarity);
-        }
-        const selected = filtered.slice(0, topK);
-        finalSelection =
-          selected.length > 0 ? selected : candidateList.slice(0, Math.min(2, topK));
+        preBudgetSelection = selectCoarseCandidates();
       }
     } else {
       // Standard coarse retrieval path (Rerank disabled or candidate list empty)
-      const filtered = candidateList.filter((item) => item.similarity >= scoreThreshold);
-      if (searchMode !== 'hybrid') {
-        filtered.sort((a, b) => b.similarity - a.similarity);
-      }
-      const selected = filtered.slice(0, topK);
-      finalSelection =
-        selected.length > 0 ? selected : candidateList.slice(0, Math.min(2, topK));
+      preBudgetSelection = selectCoarseCandidates();
     }
 
-    // Increment hit_count for recalled chunks
-    const allStoredChunks = this.getStoredChunks();
-    const recalledIds = new Set(finalSelection.map((s) => s.chunk.id));
-    allStoredChunks.forEach((c) => {
-      if (recalledIds.has(c.id)) {
-        c.hit_count = (c.hit_count || 0) + 1;
+    // Format helper for context block (also used for exact token budgeting)
+    const formatCandidateBlock = (s: RetrievedCandidate): string => {
+      const docName = docMap.get(s.chunk.doc_id) || 'document.md';
+      const datePart = s.stated_date ? ` | Stated Date: ${s.stated_date}` : '';
+      const termsSuffix =
+        s.matched_terms && s.matched_terms.length > 0
+          ? ` - Terms: ${s.matched_terms.slice(0, 4).join(', ')}`
+          : '';
+      const rerankSuffix =
+        s.rerank_score !== undefined ? ` - Rerank: ${s.rerank_score.toFixed(4)}` : '';
+      return `### [Document: ${docName}${datePart} (Position #${s.chunk.position} - Similarity: ${s.similarity.toFixed(2)}${rerankSuffix}${termsSuffix})]\n${s.chunk.content}`;
+    };
+
+    // 3. Deterministic Token Budget Waterfall (reusing context-manager.estimateTextTokens)
+    const finalSelection: RetrievedCandidate[] = [];
+    const contextParts: string[] = [];
+    let usedTokens = 0;
+    let omittedByBudget = 0;
+
+    for (let i = 0; i < preBudgetSelection.length; i++) {
+      const cand = preBudgetSelection[i]!;
+      const block = formatCandidateBlock(cand);
+      const blockTokens = estimateTextTokens(block);
+
+      if (budgetTokens !== undefined && usedTokens + blockTokens > budgetTokens) {
+        // Strict waterfall: stop admitting lower-ranked chunks rather than stuffing filler
+        omittedByBudget = preBudgetSelection.length - i;
+        break;
       }
-    });
-    this.setStoredChunks(allStoredChunks);
+
+      finalSelection.push(cand);
+      contextParts.push(block);
+      usedTokens += blockTokens;
+    }
+
+    const unusedTokens =
+      budgetTokens !== undefined ? Math.max(0, budgetTokens - usedTokens) : undefined;
+
+    // Increment hit_count only for actually admitted chunks
+    if (finalSelection.length > 0) {
+      const allStoredChunks = this.getStoredChunks();
+      const recalledIds = new Set(finalSelection.map((s) => s.chunk.id));
+      allStoredChunks.forEach((c) => {
+        if (recalledIds.has(c.id)) {
+          c.hit_count = (c.hit_count || 0) + 1;
+        }
+      });
+      this.setStoredChunks(allStoredChunks);
+    }
 
     const formattedChunks: KnowledgeRetrievalChunk[] = finalSelection.map((s) => ({
       id: s.chunk.id,
@@ -1191,21 +1549,45 @@ export class LocalKnowledgeAdapter implements IKnowledgeAdapter {
       rerank_rank: s.rerank_rank,
       rank_delta: s.rank_delta,
       matched_terms: s.matched_terms,
+      ...(s.stated_date ? { stated_date: s.stated_date } : {}),
+      ...(s.stated_date_source ? { stated_date_source: s.stated_date_source } : {}),
+      explain: {
+        found_by: s.found_by,
+        ...(s.bm25_rank !== undefined ? { bm25_rank: s.bm25_rank } : {}),
+        ...(s.vector_rank !== undefined ? { vector_rank: s.vector_rank } : {}),
+        ...(s.rrf_rank !== undefined ? { rrf_rank: s.rrf_rank } : {}),
+        ...(s.rerank_rank !== undefined ? { rerank_rank: s.rerank_rank } : {}),
+        lexical_coverage: s.lexical_coverage,
+        admitted_by: s.admitted_by ?? 'coarse_threshold',
+      },
     }));
 
-    const contextParts = formattedChunks.map((c) => {
-      const termsSuffix =
-        c.matched_terms && c.matched_terms.length > 0
-          ? ` - Terms: ${c.matched_terms.slice(0, 4).join(', ')}`
-          : '';
-      const rerankSuffix =
-        c.rerank_score !== undefined ? ` - Rerank: ${c.rerank_score.toFixed(4)}` : '';
-      return `### [Document: ${c.doc_name} (Position #${c.position} - Similarity: ${c.similarity.toFixed(2)}${rerankSuffix}${termsSuffix})]\n${c.content}`;
-    });
+    const abstained = formattedChunks.length === 0;
+    const abstainReason: KnowledgeAbstainReason | undefined = abstained
+      ? bm25Results.length === 0 && vectorHitsCount === 0
+        ? 'no_query_match'
+        : 'below_relevance_floor'
+      : undefined;
+
+    const retrievalSummary: KnowledgeRetrievalSummary = {
+      query_tokens: queryTokens,
+      total_active_chunks: chunks.length,
+      bm25_hits: bm25Results.length,
+      vector_hits: vectorHitsCount,
+      filtered_below_floor: filteredBelowFloor,
+      omitted_by_budget: omittedByBudget,
+      used_tokens: usedTokens,
+      ...(budgetTokens !== undefined
+        ? { budget_tokens: budgetTokens, unused_tokens: unusedTokens }
+        : {}),
+    };
 
     return {
       context: contextParts.join('\n\n'),
       chunks: formattedChunks,
+      abstained,
+      ...(abstainReason ? { abstain_reason: abstainReason } : {}),
+      retrieval_summary: retrievalSummary,
       ...(vectorStatus ? { vector_status: vectorStatus } : {}),
       ...(vectorError ? { vector_error: vectorError } : {}),
     };

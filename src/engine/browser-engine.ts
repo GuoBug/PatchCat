@@ -1831,6 +1831,19 @@ export class BrowserWorkflowEngine {
             typeof node.data.config?.['rrfK'] === 'number'
               ? (node.data.config['rrfK'] as number)
               : 60;
+          const strictRelevanceFloor =
+            typeof node.data.config?.['strictRelevanceFloor'] === 'boolean'
+              ? (node.data.config['strictRelevanceFloor'] as boolean)
+              : undefined;
+          const maxContextTokens =
+            typeof node.data.config?.['maxContextTokens'] === 'number' &&
+            node.data.config['maxContextTokens'] > 0
+              ? Math.floor(node.data.config['maxContextTokens'] as number)
+              : undefined;
+          const preferNewest =
+            typeof node.data.config?.['preferNewest'] === 'boolean'
+              ? (node.data.config['preferNewest'] as boolean)
+              : undefined;
 
           const settings = this.resolveSettings(options);
           const storageMode = settings.storageMode;
@@ -1839,6 +1852,22 @@ export class BrowserWorkflowEngine {
           let recalledChunks: unknown[] = [];
           let vectorStatus: 'disabled' | 'active' | 'degraded' | undefined = undefined;
           let vectorError: string | undefined = undefined;
+          let abstained: boolean | undefined = undefined;
+          let abstainReason: 'empty_kb' | 'no_query_match' | 'below_relevance_floor' | undefined =
+            undefined;
+          let retrievalSummary:
+            | {
+                query_tokens: string[];
+                total_active_chunks: number;
+                bm25_hits: number;
+                vector_hits: number;
+                filtered_below_floor: number;
+                omitted_by_budget: number;
+                used_tokens: number;
+                budget_tokens?: number;
+                unused_tokens?: number;
+              }
+            | undefined = undefined;
 
           if (kbId) {
             // 1. If in server mode, try server retrieval endpoint
@@ -1901,6 +1930,9 @@ export class BrowserWorkflowEngine {
                     bm25Weight,
                     vectorWeight,
                     rrfK,
+                    ...(strictRelevanceFloor !== undefined ? { strictRelevanceFloor } : {}),
+                    ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
+                    ...(preferNewest !== undefined ? { preferNewest } : {}),
                     ...(isEmbeddingEnabled && embeddingConfig
                       ? {
                           embedding: {
@@ -1923,6 +1955,9 @@ export class BrowserWorkflowEngine {
                   if (retrieved) {
                     vectorStatus = retrieved.vector_status;
                     vectorError = retrieved.vector_error;
+                    abstained = retrieved.abstained;
+                    abstainReason = retrieved.abstain_reason;
+                    retrievalSummary = retrieved.retrieval_summary;
                   }
                 }
               } catch (err) {
@@ -1954,6 +1989,8 @@ export class BrowserWorkflowEngine {
                 matched_terms: [],
               },
             ];
+            abstained = false;
+            abstainReason = undefined;
           }
 
           // Projected, secret-free rerank status for the rank-transition inspector.
@@ -1965,12 +2002,25 @@ export class BrowserWorkflowEngine {
             (node.data.config?.['rerank'] as KnowledgeRerankOptions | undefined)?.enabled,
           );
 
+          const finalAbstained = recalledChunks.length === 0 ? true : Boolean(abstained);
+          const finalAbstainReason:
+            | 'empty_kb'
+            | 'no_query_match'
+            | 'below_relevance_floor'
+            | undefined = finalAbstained
+            ? abstainReason ??
+              (!kbId || retrievalSummary?.total_active_chunks === 0 ? 'empty_kb' : 'no_query_match')
+            : undefined;
+
           output = {
             result: contextStr,
             context: contextStr,
             chunks: recalledChunks,
             query,
             searchMode,
+            abstained: finalAbstained,
+            ...(finalAbstainReason ? { abstain_reason: finalAbstainReason } : {}),
+            ...(retrievalSummary ? { retrieval_summary: retrievalSummary } : {}),
             ...(vectorStatus ? { vector_status: vectorStatus } : {}),
             ...(vectorError ? { vector_error: vectorError } : {}),
             ...(rerankRequested ? { rerank: { enabled: true } } : {}),
